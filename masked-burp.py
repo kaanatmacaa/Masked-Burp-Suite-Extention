@@ -249,14 +249,10 @@ class BurpExtender(IBurpExtender, ITab, IMessageEditorTabFactory):
         JOptionPane.showMessageDialog(self._ui, "Added %d common keys. Click Apply to activate." % added)
 
     def _on_preview(self, event):
-        # Read Swing editor contents on the EDT. The expensive masking work is
-        # performed by SwingWorker in the background.
         in_bytes = self._previewIn.getText()
         in_s = self._helpers.bytesToString(in_bytes) if in_bytes else ""
         patterns = self._get_pattern_snapshot()
 
-        # Invalidate any earlier preview so that an older, slower job cannot
-        # overwrite the result of a more recent click or Apply/Reset action.
         self._preview_generation += 1
         generation = self._preview_generation
 
