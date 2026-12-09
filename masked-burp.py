@@ -13,7 +13,7 @@
 #   - Redaction keys are configurable and persisted
 
 from burp import IBurpExtender, ITab, IMessageEditorTabFactory, IMessageEditorTab
-from javax.swing import JPanel, JButton, JLabel, JOptionPane, SwingUtilities, BorderFactory
+from javax.swing import JPanel, JButton, JLabel, JOptionPane, SwingUtilities, BorderFactory, SwingWorker
 from java.awt import BorderLayout, GridBagLayout, GridBagConstraints, Insets, Font
 from java.util.regex import Pattern
 
@@ -45,6 +45,8 @@ class BurpExtender(IBurpExtender, ITab, IMessageEditorTabFactory):
 
         self._keys = self._load_keys() or list(DEFAULT_KEYS)
         self._compile_patterns()
+        self._preview_generation = 0
+        self._preview_worker = None
 
         self._ui = self._build_settings_ui()
         callbacks.addSuiteTab(self)
@@ -168,12 +170,12 @@ class BurpExtender(IBurpExtender, ITab, IMessageEditorTabFactory):
         apply_btn = JButton("Apply", actionPerformed=self._on_apply)
         reset_btn = JButton("Reset defaults", actionPerformed=self._on_reset)
         add_common_btn = JButton("Add common keys", actionPerformed=self._on_add_common)
-        preview_btn = JButton("Update preview", actionPerformed=self._on_preview)
+        self._preview_button = JButton("Update preview", actionPerformed=self._on_preview)
 
         bottom.add(apply_btn, bc); bc.gridx += 1
         bottom.add(reset_btn, bc); bc.gridx += 1
         bottom.add(add_common_btn, bc); bc.gridx += 1
-        bottom.add(preview_btn, bc)
+        bottom.add(self._preview_button, bc)
 
         bc.gridx = 0
         bc.gridy = 1
@@ -249,8 +251,31 @@ class BurpExtender(IBurpExtender, ITab, IMessageEditorTabFactory):
     def _on_preview(self, event):
         in_bytes = self._previewIn.getText()
         in_s = self._helpers.bytesToString(in_bytes) if in_bytes else ""
-        out_s = self.redact_string(in_s)
-        self._previewOut.setText(self._helpers.stringToBytes(out_s))
+        patterns = self._get_pattern_snapshot()
+
+        self._preview_generation += 1
+        generation = self._preview_generation
+
+        previous_worker = self._preview_worker
+        if previous_worker is not None:
+            try:
+                previous_worker.cancel(True)
+            except:
+                pass
+
+        self._preview_button.setEnabled(False)
+        self._status.setText("Updating preview in background...")
+
+        worker = _PreviewWorker(self, in_s, patterns, generation)
+        self._preview_worker = worker
+        try:
+            worker.execute()
+        except Exception as e:
+            if generation == self._preview_generation:
+                self._preview_worker = None
+                self._preview_button.setEnabled(True)
+                self._refresh_status()
+            self._callbacks.printError("Masked preview could not be started: %s" % e)
 
     def _repaint_burp(self):
         try:
@@ -271,16 +296,30 @@ class BurpExtender(IBurpExtender, ITab, IMessageEditorTabFactory):
         self._re_auth = Pattern.compile(r"(?im)^Authorization\s*:\s*([^\r\n]+)$")
         self._re_cookie = Pattern.compile(r"(?im)^Cookie\s*:\s*([^\r\n]+)$")
 
-    def redact_string(self, s):
-        s = self._replace_group(s, self._re_kv, 3, MASK)
-        s = self._replace_group(s, self._re_json_dq, 2, MASK)
-        s = self._replace_group(s, self._re_json_sq, 2, MASK)
+    def _get_pattern_snapshot(self):
+        return (
+            self._re_kv,
+            self._re_json_dq,
+            self._re_json_sq,
+            self._re_auth,
+            self._re_cookie,
+            frozenset([k.lower() for k in self._keys])
+        )
 
-        lower_keys = set([k.lower() for k in self._keys])
+    def redact_string(self, s):
+        return self._redact_string_with_patterns(s, self._get_pattern_snapshot())
+
+    def _redact_string_with_patterns(self, s, patterns):
+        re_kv, re_json_dq, re_json_sq, re_auth, re_cookie, lower_keys = patterns
+
+        s = self._replace_group(s, re_kv, 3, MASK)
+        s = self._replace_group(s, re_json_dq, 2, MASK)
+        s = self._replace_group(s, re_json_sq, 2, MASK)
+
         if "authorization" in lower_keys:
-            s = self._replace_group(s, self._re_auth, 1, MASK)
+            s = self._replace_group(s, re_auth, 1, MASK)
         if "cookie" in lower_keys:
-            s = self._replace_group(s, self._re_cookie, 1, MASK)
+            s = self._replace_group(s, re_cookie, 1, MASK)
 
         return s
 
@@ -294,6 +333,43 @@ class BurpExtender(IBurpExtender, ITab, IMessageEditorTabFactory):
             last = m.end(group_index)
         out.append(s[last:])
         return "".join(out)
+
+
+class _PreviewWorker(SwingWorker):
+    """Masks preview text off the EDT and publishes the result on the EDT."""
+
+    def __init__(self, extender, input_text, patterns, generation):
+        SwingWorker.__init__(self)
+        self._extender = extender
+        self._input_text = input_text
+        self._patterns = patterns
+        self._generation = generation
+
+    def doInBackground(self):
+        return self._extender._redact_string_with_patterns(
+            self._input_text, self._patterns
+        )
+
+    def done(self):
+        if self._generation != self._extender._preview_generation:
+            return
+
+        try:
+            masked_text = self.get()
+            masked_bytes = self._extender._helpers.stringToBytes(masked_text)
+            self._extender._previewOut.setText(masked_bytes)
+            self._extender._refresh_status()
+        except Exception as e:
+            self._extender._callbacks.printError(
+                "Masked preview failed: %s" % e
+            )
+            self._extender._status.setText(
+                "Preview failed. See the Extender output for details."
+            )
+        finally:
+            if self._generation == self._extender._preview_generation:
+                self._extender._preview_worker = None
+                self._extender._preview_button.setEnabled(True)
 
 
 class _MaskedTab(IMessageEditorTab):
